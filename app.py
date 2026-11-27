@@ -312,7 +312,8 @@ while s <= target_end_seq:
 eff("目标发货月份",
     f"锚点={anchor_year}年{anchor_month}月，"
     f"目标期：{target_start_year}年{target_start_month}月→{target_end_year}年{target_end_month}月"
-    f"（{len(target_months_set)}个月份）。强季节只看目标期同月，弱季节放开全部。")
+    f"（{len(target_months_set)}个月份）。")
+st.sidebar.caption("强季节SKU只用目标期同月样本（可在「样本窗口与有效样本」放宽到邻近月），弱季节放开全部月份。")
 
 # ---------- 时间衰减 ----------
 with st.sidebar.expander("时间衰减加权", expanded=True):
@@ -383,20 +384,20 @@ with st.sidebar.expander("新品与基准", expanded=False):
     )
     new_product_min_orders = st.slider(
         "新品订单量门槛", 1, 100, 20,
-        help="目标期总单量<此值也视为新品，避免低单量偶然性。"
+        help="目标期同月（跨年累加）原始单量<此值也视为新品。注意：是历史所有同月的累计单量，非单月单量。"
     )
     st.caption(
-        f"新品：历史月数≤{new_product_threshold} 或 目标期单量<{new_product_min_orders}"
+        f"新品：历史月数≤{new_product_threshold} 或 同月累计单量<{new_product_min_orders}（历史各同月相加）"
     )
 
     k_val = st.slider(
         "收缩强度 k", 1, 20, 8,
-        help="自身权重=n/(n+k)，n=自身样本月数（强季节=目标期同月有出单月数，弱季节=全历史有出单月数）。k越大越信基准，越小越信自身。"
+        help="自身权重=n_eff/(n_eff+k)，n_eff=有效样本量（见下方「有效样本口径」）。k越大越信基准，越小越信自身。"
     )
     _est_n = target_end_seq - target_start_seq + 1
     st.caption(
-        f"k={k_val}：强季节SKU n≈{_est_n}个月×年数，弱季节SKU n=全历史月数 → "
-        f"n={_est_n}时自身权重≈{_est_n/(_est_n+k_val):.0%}，基准≈{k_val/(_est_n+k_val):.0%}"
+        f"k={k_val}：n_eff 由月数与单量共同决定（下方可调）。"
+        f"如 n_eff=9 → 自身权重 {9/(9+k_val):.0%}，基准 {k_val/(9+k_val):.0%}"
     )
 
     col_a1, col_a2 = st.columns(2)
@@ -414,6 +415,53 @@ with st.sidebar.expander("新品与基准", expanded=False):
     st.caption(
         f"k_cat={int(k_cat)}：n={int(k_cat)}时各占50%，n大偏向子层，n小偏向父层。"
     )
+
+
+# ---------- 样本窗口与有效样本口径 ----------
+with st.sidebar.expander("样本窗口与有效样本", expanded=False):
+    st.caption("控制「目标期样本」取多宽的月份，以及自身权重 n 怎么算。")
+
+    same_month_window = st.select_slider(
+        "同月样本窗口",
+        options=[0, 1, 2],
+        value=0,
+        format_func=lambda x: {0: "仅目标月（严格）", 1: "含相邻月 ×0.6", 2: "含隔2月 ×0.3"}[x],
+        help="目标期只有1个月时，严格同月只有3个年度观测；放宽到±1可把12月/2月按0.6纳入，样本更平滑。"
+    )
+
+    col_n1, col_n2 = st.columns(2)
+    with col_n1:
+        n_months_cap = st.number_input(
+            "每月折算上限", min_value=1.0, max_value=10.0, value=3.0, step=0.5,
+            help="一个月的数据最多折算几个等效观测（防同月内多笔订单/多变体被当独立样本）。"
+        )
+    with col_n2:
+        orders_per_equiv = st.number_input(
+            "每N单折算1个", min_value=1.0, max_value=200.0, value=30.0, step=5.0,
+            help="多少真实订单折算1个等效观测。越小→单量越重要；越大→越只看月数。"
+        )
+    st.caption(
+        f"n_eff = min(月数×{n_months_cap:g}, 单量÷{orders_per_equiv:g})。"
+        f"例：3个月500单 → min({3*n_months_cap:g}, {500/orders_per_equiv:.1f}) = {min(3*n_months_cap, 500/orders_per_equiv):.1f}；"
+        f"3个月5单 → {min(3*n_months_cap, 5/orders_per_equiv):.1f}"
+    )
+
+    st.divider()
+    benchmark_recency = st.checkbox(
+        "基准层近三年加权", value=False,
+        help="开启后基准按年差衰减，最近年份主导；关闭则3个年度近似等权。"
+    )
+    if benchmark_recency:
+        recency_lambda = st.slider(
+            "近年权重衰减率", 0.40, 1.00, 0.80, 0.05,
+            help="去年×λ、前年×λ²。0.80 → 最近年约占45%，前年32%，三年前22%。"
+        )
+        st.caption(
+            f"最近年 : 前年 : 三年前 ≈ {1:.0%} : {recency_lambda:.0%} : {recency_lambda**2:.0%}"
+        )
+    else:
+        recency_lambda = 0.80
+        st.caption("⚪ 已关闭，三个年度近似等权（各约1/3）")
 
 
 # ==========================================================
@@ -665,6 +713,11 @@ else:
             engine.params["trend_min_orders"] = trend_min_orders
             engine.new_product_threshold = new_product_threshold
             engine.params["new_product_min_orders"] = new_product_min_orders
+            engine.params["same_month_window"] = int(same_month_window)
+            engine.params["n_months_cap"] = float(n_months_cap)
+            engine.params["orders_per_equiv"] = float(orders_per_equiv)
+            engine.params["benchmark_recency"] = bool(benchmark_recency)
+            engine.params["benchmark_recency_lambda"] = float(recency_lambda)
             engine.k_cat = float(k_cat)
             engine.seasonal_categories = seasonal_cats
             engine.shift_threshold_high = float(shift_high_f)
@@ -824,6 +877,7 @@ if st.session_state.df_results is not None:
         df_show = df_show[df_show["一级分类"].isin(cat_filter)]
 
     base_cols = ["SKU", "SPU", "一级分类", "室内外", "历史月数", "自身样本月数",
+                 "自身样本单量", "有效样本n", "目标期单量", "是否新品",
                  "收缩权重_a", "季节偏移量", "季节性来源", "基准层级", "基准观测数"]
     base_cols = [c for c in base_cols if c in df_show.columns]
 
@@ -841,6 +895,10 @@ if st.session_state.df_results is not None:
         fmt = {}
         if "收缩权重_a" in tab_cols:
             fmt["收缩权重_a"] = "{:.3f}"
+        if "有效样本n" in tab_cols:
+            fmt["有效样本n"] = "{:.1f}"
+        if "基准观测数" in tab_cols:
+            fmt["基准观测数"] = "{:.0f}"
         if "季节偏移量" in tab_cols:
             fmt["季节偏移量"] = "{:.0%}"
         for c in tab_cols:
@@ -869,6 +927,8 @@ if st.session_state.df_results is not None:
                 - 室内外：{_row.get('室内外', '—')}
                 - 历史月数：{_row.get('历史月数', '—')}
                 - 自身样本月数：{_row.get('自身样本月数', '—')}
+                - 自身样本单量：{_row.get('自身样本单量', '—')}
+                - 有效样本n：{_row.get('有效样本n', '—')}
                 - 目标期单量：{_row.get('目标期单量', '—')}
                 - 是否新品：{_row.get('是否新品', '—')}
                 - 季节偏移量：{_row.get('季节偏移量', 0):.0%}
@@ -877,9 +937,9 @@ if st.session_state.df_results is not None:
             with _pc2:
                 path_tab.markdown("**计算参数**")
                 path_tab.markdown(f"""
-                - 收缩权重 a：{_row.get('收缩权重_a', 0):.3f}
+                - 收缩权重 a = n_eff/(n_eff+k)：{_row.get('收缩权重_a', 0):.3f}
                 - 基准层级：{_row.get('基准层级', '—')}
-                - 基准观测数：{_row.get('基准观测数', '—')}
+                - 基准观测数：{_row.get('基准观测数', '—'):.0f}
                 - 基准父层：{_row.get('基准父层', '—')}
                 - 趋势α：{_row.get('趋势alpha', 0):.2f}
                 - 是否减仓：{_row.get('是否减仓', '否')}
