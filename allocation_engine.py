@@ -76,6 +76,14 @@ class AllocationEngine:
         "shift_threshold_low": 0.10,
         "cat_shift_threshold": 0.15,
         "shift_min_orders": 50,
+        # 同月样本窗口：0=仅目标月(严格同月)，1=含相邻月(相似度0.6)，2=含隔2月(0.3)
+        "same_month_window": 0,
+        # 有效样本量折算：n_eff = min(月数×n_months_cap, 单量/orders_per_equiv)
+        "n_months_cap": 3.0,
+        "orders_per_equiv": 30.0,
+        # 基准层近三年加权：按年差 λ^年差 衰减，让最近年份主导
+        "benchmark_recency": False,
+        "benchmark_recency_lambda": 0.80,
     }
 
     def _load_params(self):
@@ -176,6 +184,58 @@ class AllocationEngine:
         return recent_lo, recent_hi, far_lo, far_hi
 
     # =========================================================
+    # 辅助：月份相似度 / 样本窗口 / 有效样本量
+    # =========================================================
+    @staticmethod
+    def _month_similarity(m, target_months):
+        """月份相似度：同月=1.0，相邻月=0.6，隔2月=0.3，其余=0.1（环形距离）。"""
+        m = int(m)
+        best = 0.1
+        for tm in target_months:
+            d = abs(m - tm)
+            d = min(d, 12 - d)
+            if d == 0:
+                return 1.0
+            elif d == 1:
+                best = max(best, 0.6)
+            elif d == 2:
+                best = max(best, 0.3)
+        return best
+
+    def _sample_similarity(self, df):
+        """返回每行相对目标期的月份相似度（已计算过则直接复用）。"""
+        if "样本相似度_py" in df.columns:
+            return df["样本相似度_py"]
+        target_months = self._get_target_months()
+        return df["月"].apply(lambda m: self._month_similarity(m, target_months))
+
+    def _same_window_weight(self, df):
+        """目标期样本窗口权重（窗口外=0），窗口宽度由 same_month_window 控制。
+
+        0=仅目标月(相似度1.0)；1=含相邻月(≥0.6)；2=含隔2月(≥0.3)。
+        返回的权重即月份相似度本身，与 Step2 衰减口径一致，不重复打折。
+        """
+        sim = self._sample_similarity(df)
+        window = int(self.params.get("same_month_window", 0) or 0)
+        threshold = {0: 0.99, 1: 0.55, 2: 0.25}.get(window, 0.0)
+        return sim.where(sim >= threshold, 0.0)
+
+    def _effective_n(self, months, orders):
+        """有效独立观测数 = min(结构上限, 单量上限)。
+
+        月数只是结构样本量：同一个月内多个变体/多笔订单高度相关，
+        不能当作独立观测；单量才代表信息量。两者取小：
+          结构上限 = 月数 × n_months_cap（默认3，一个月最多折算3个等效观测）
+          单量上限 = 订单量 / orders_per_equiv（默认30，30单折算1个等效观测）
+        """
+        cap = float(self.params.get("n_months_cap", 3.0) or 0.0)
+        per = float(self.params.get("orders_per_equiv", 30.0) or 0.0)
+        struct_n = max(0.0, float(months)) * cap
+        volume_n = max(0.0, float(orders)) / per if per > 0 else float("inf")
+        return min(struct_n, volume_n)
+
+
+    # =========================================================
     # Step 1: 运算SKU映射
     # =========================================================
     def step1_sku_mapping(self):
@@ -211,7 +271,6 @@ class AllocationEngine:
 
         df["月份序号_py"] = df["年"] * 12 + df["月"]
         dist = anchor - df["月份序号_py"]
-        in_target = df["在目标期"] == 1 if "在目标期" in df.columns else pd.Series(True, index=df.index)
 
         # 判断是否为同月（月份编号在目标期月份列表中）
         target_months = self._get_target_months()
@@ -219,21 +278,8 @@ class AllocationEngine:
         is_same_month = df["月"].astype(int).isin(target_months_set)
 
         # 月份相似度权重：同月=1.0，相邻月=0.6，隔2月=0.3，隔3月以上=0.1
-        def month_similarity(m, target_mths):
-            m = int(m)
-            best = 0.1
-            for tm in target_mths:
-                d = abs(m - tm)
-                d = min(d, 12 - d)  # 环形距离
-                if d == 0:
-                    return 1.0
-                elif d == 1:
-                    best = max(best, 0.6)
-                elif d == 2:
-                    best = max(best, 0.3)
-            return best
-
-        month_sim = df["月"].apply(lambda m: month_similarity(m, target_months))
+        month_sim = df["月"].apply(lambda m: self._month_similarity(m, target_months))
+        df["样本相似度_py"] = month_sim
 
         # 判断是否为强季节品类
         is_seasonal_cat = df["一级分类"].isin(cats) if "一级分类" in df.columns else pd.Series(False, index=df.index)
@@ -401,10 +447,15 @@ class AllocationEngine:
         cats = self._get_seasonal_categories()
 
         target_months_set = set(target_months)
-        is_same_month = df["月"].astype(int).isin(target_months_set)
-        same_month_df = df[is_same_month].copy()
+        # 目标期样本窗口：默认仅目标月；开启窗口后纳入相邻/隔2月（相似度作为权重）
+        window_w = self._same_window_weight(df)
+        same_month_df = df[window_w > 0].copy()
+        # 严格目标月（不含窗口扩展）：仅用于新品判定的单量口径，
+        # 保证放宽样本窗口不会改变新品身份（否则 a 会从0直接跳到高位）
+        strict_df = df[df["月"].astype(int).isin(target_months_set)]
         all_grouped = dict(tuple(df.groupby("运算SKU_py")))
         same_groups = dict(tuple(same_month_df.groupby("运算SKU_py")))
+        strict_groups = dict(tuple(strict_df.groupby("运算SKU_py")))
 
         self.compute_seasonal_shifts()
 
@@ -451,12 +502,16 @@ class AllocationEngine:
 
             total = group["加权合计_py"].sum()
             wh_sums = {wh: group[f"加权_{wh}_py"].sum() for wh in WAREHOUSES}
-            # raw_total 固定为"目标期同月原始单量"（不随强弱季节分支变化）。
+            # raw_total 固定为"严格目标月原始单量"（不随强弱季节分支、也不随样本窗口变化）。
             # 否则弱季节 SKU 的"目标期单量"实为全历史单量，新品订单量门槛永不触发
-            raw_total = int(same_rows[WAREHOUSES].sum(axis=1).sum()) if len(same_rows) > 0 else 0
+            strict_rows = strict_groups.get(sku, pd.DataFrame())
+            raw_total = int(strict_rows[WAREHOUSES].sum(axis=1).sum()) if len(strict_rows) > 0 else 0
+            # 自身样本的真实订单量（参与 n_eff 折算，让高单量SKU获得更高信任度）
+            self_orders = int(group[WAREHOUSES].sum(axis=1).sum())
             sku_weighted[sku] = {
                 "total": total,
                 "raw_total": raw_total,
+                "self_orders": self_orders,
                 "wh_sums": wh_sums,
                 "self_ratios": {wh: wh_sums[wh] / total for wh in WAREHOUSES},
                 "used_months": used_months,
@@ -497,14 +552,27 @@ class AllocationEngine:
     def step4_benchmark(self):
         k_cat = float(self.k_cat)
 
-        if "在目标期_py" in self.df_raw.columns:
-            all_target = self.df_raw[self.df_raw["在目标期_py"] == 1]
+        # 目标期样本窗口（与 step3 同口径）：默认仅同月，开启窗口后纳入邻近月
+        w = self._same_window_weight(self.df_raw)
+        # 基准层近三年加权（可选）：按年差 λ^年差 衰减，让最近年份主导
+        if bool(self.params.get("benchmark_recency", False)):
+            rec_lambda = float(self.params.get("benchmark_recency_lambda", 0.8) or 0.0)
+            anchor = int(self.params["anchor"])
+            years_ago = (anchor // 12 - self.df_raw["年"].astype(int)).clip(lower=0)
+            w = w * (rec_lambda ** years_ago)
+
+        all_target = self.df_raw[w > 0].copy()
+        all_target["_bm_w"] = w[w > 0]
+        bm_w_total = float(all_target["_bm_w"].sum())
+
+        if len(all_target) == 0:
+            overall_total = 0.0
+            overall_ratios = {wh: 0.25 for wh in WAREHOUSES}
         else:
-            target_months = set(self._get_target_months())
-            all_target = self.df_raw[self.df_raw["月"].apply(lambda m: int(m) in target_months)]
-        overall_total = all_target[WAREHOUSES].sum(axis=1).sum()
-        overall_ratios = ({wh: all_target[wh].sum() / overall_total for wh in WAREHOUSES}
-                          if overall_total > 0 else {wh: 0.25 for wh in WAREHOUSES})
+            overall_total = float((all_target[WAREHOUSES].sum(axis=1) * all_target["_bm_w"]).sum())
+            overall_ratios = ({wh: float((all_target[wh] * all_target["_bm_w"]).sum()) / overall_total
+                               for wh in WAREHOUSES}
+                              if overall_total > 0 else {wh: 0.25 for wh in WAREHOUSES})
 
         df = self.df_raw
         df_by_sku = dict(tuple(df.groupby("运算SKU_py")))
@@ -520,16 +588,16 @@ class AllocationEngine:
             }
 
         def compute_group_obs(group_col):
-            """按分组的原始观测占比 + 观测数（不做收缩）。"""
-            grouped = all_target.groupby(group_col)
+            """按分组的加权观测占比 + 有效观测数（权重=窗口相似度×近年衰减）。"""
             bm = {}
-            for label, group in grouped:
-                wh_sums = {wh: group[wh].sum() for wh in WAREHOUSES}
+            for label, group in all_target.groupby(group_col):
+                gw = group["_bm_w"]
+                wh_sums = {wh: float((group[wh] * gw).sum()) for wh in WAREHOUSES}
                 total = sum(wh_sums.values())
                 if total == 0:
                     continue
                 bm[label] = {
-                    "观测数": len(group),
+                    "观测数": float(gw.sum()),
                     "观测占比": {wh: wh_sums[wh] / total for wh in WAREHOUSES},
                 }
             return bm
@@ -575,7 +643,7 @@ class AllocationEngine:
             indoor = info["室内外"]
             used_level = "全公司"
             bm_ratios = dict(overall_ratios)
-            bm_n = overall_total
+            bm_n = bm_w_total
             bm_parent = "—"
 
             if spu and spu in spu_shrunk:
@@ -647,7 +715,9 @@ class AllocationEngine:
                 {"benchmark": {wh: 0.25 for wh in WAREHOUSES}, "level": "全公司", "info": {}}
             )
 
-            n = sw.get("used_months", sw["target_months"])
+            n_months = sw.get("used_months", sw["target_months"])
+            # 有效样本量：月数(结构)与单量(信息量)取小，避免"30个月但只有20单"被过度信任
+            n_eff = self._effective_n(n_months, sw.get("self_orders", 0))
             history = sw["history_months"]
             target_orders = int(sw.get("raw_total", sw.get("total", 0)))
 
@@ -658,7 +728,7 @@ class AllocationEngine:
             if is_new:
                 a = 0.0
             else:
-                a_raw = n / (n + k) if (n + k) > 0 else 0
+                a_raw = n_eff / (n_eff + k) if (n_eff + k) > 0 else 0
                 a = min(a_max, max(a_min, a_raw))
 
             final = {wh: a * sw["self_ratios"][wh] + (1 - a) * sb["benchmark"][wh]
@@ -709,6 +779,8 @@ class AllocationEngine:
                 "一级分类": sb["info"].get("一级分类", ""),
                 "历史月数": sw["history_months"],
                 "自身样本月数": sw.get("used_months", sw["target_months"]),
+                "自身样本单量": sw.get("self_orders", 0),
+                "有效样本n": round(float(n_eff), 2),
                 "目标期单量": target_orders,
                 "是否新品": "是" if is_new else "否",
                 "收缩权重_a": a,
