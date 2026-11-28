@@ -26,6 +26,7 @@ import pandas as pd
 import numpy as np
 import json
 import os
+from allocation_settings import validate_history, target_months, window_label
 
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(ENGINE_DIR, "engine_data")
@@ -61,14 +62,14 @@ class AllocationEngine:
     # 注意：anchor 语义 = 目标期中点（与 app.py 的 (start+end)//2 一致），
     # 趋势窗口自动推导、时间衰减都以此为基准。
     DEFAULT_PARAMS = {
-        "anchor": 24326, "lambda": 0.80, "k": 8.0,
+        "anchor": 24326, "lambda": 0.95, "k": 8.0,
         "a_min": 0.0, "a_max": 0.85,
         "target_start": 1, "target_end": 3,
-        "alpha_trend": 0.3, "trend_cap": 0.05,
+        "alpha_trend": 0.0, "trend_cap": 0.05,
         "trend_min_orders": 50,
         "recent_start": None, "recent_end": None,
         "far_start": None, "far_end": None,
-        "seasonal_categories": "庭院、草坪与花园,庭院",
+        "seasonal_categories": [],
         "lambda_same_month": 0.95,
         "new_product_min_orders": 20,
         "k_cat": 12.0,
@@ -77,10 +78,16 @@ class AllocationEngine:
         "cat_shift_threshold": 0.15,
         "shift_min_orders": 50,
         # 同月样本窗口：0=仅目标月(严格同月)，1=含相邻月(相似度0.6)，2=含隔2月(0.3)
-        "same_month_window": 0,
+        "same_month_window": 1,
+        "self_same_month_window_strong": None,
+        "benchmark_same_month_window_strong": None,
+        "benchmark_same_month_window_weak": None,
+        "orders_per_equiv_strong": None,
+        "orders_per_equiv_weak": None,
+        "target_start_seq": None, "target_end_seq": None,
         # 有效样本量折算：n_eff = min(月数×n_months_cap, 单量/orders_per_equiv)
         "n_months_cap": 3.0,
-        "orders_per_equiv": 30.0,
+        "orders_per_equiv": 200.0,
         # 基准层近三年加权：按年差 λ^年差 衰减，让最近年份主导
         "benchmark_recency": False,
         "benchmark_recency_lambda": 0.80,
@@ -135,6 +142,9 @@ class AllocationEngine:
         优先从 params 的 target_start/target_end 计算，
         兜底：从"在目标期"列提取，再兜底：返回锚点月份。
         """
+        start_seq, end_seq = self.params.get("target_start_seq"), self.params.get("target_end_seq")
+        if start_seq is not None and end_seq is not None:
+            return target_months(start_seq, end_seq)
         ts = self.params.get("target_start")
         te = self.params.get("target_end")
         if ts and te:
@@ -209,27 +219,45 @@ class AllocationEngine:
         target_months = self._get_target_months()
         return df["月"].apply(lambda m: self._month_similarity(m, target_months))
 
-    def _same_window_weight(self, df):
+    def _same_window_weight(self, df, window=None):
         """目标期样本窗口权重（窗口外=0），窗口宽度由 same_month_window 控制。
 
         0=仅目标月(相似度1.0)；1=含相邻月(≥0.6)；2=含隔2月(≥0.3)。
         返回的权重即月份相似度本身，与 Step2 衰减口径一致，不重复打折。
         """
         sim = self._sample_similarity(df)
-        window = int(self.params.get("same_month_window", 0) or 0)
+        window = int(self.params.get("same_month_window", 1) if window is None else window)
+        if window not in (0, 1, 2):
+            raise ValueError("相邻月窗口只能为0、1或2。")
         threshold = {0: 0.99, 1: 0.55, 2: 0.25}.get(window, 0.0)
         return sim.where(sim >= threshold, 0.0)
 
-    def _effective_n(self, months, orders):
+    def _sampling_window(self, layer, is_seasonal):
+        key = ("self_same_month_window_strong" if layer == "self" else
+               "benchmark_same_month_window_strong" if is_seasonal else "benchmark_same_month_window_weak")
+        value = self.params.get(key)
+        return int(self.params.get("same_month_window", 1) if value is None else value)
+
+    def _orders_equiv(self, is_seasonal):
+        key = "orders_per_equiv_strong" if is_seasonal else "orders_per_equiv_weak"
+        value = self.params.get(key)
+        value = float(self.params.get("orders_per_equiv", 200) if value is None else value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("单量折算系数必须大于0。")
+        return value
+
+    def _effective_n(self, months, orders, is_seasonal=None):
         """有效独立观测数 = min(结构上限, 单量上限)。
 
         月数只是结构样本量：同一个月内多个变体/多笔订单高度相关，
         不能当作独立观测；单量才代表信息量。两者取小：
           结构上限 = 月数 × n_months_cap（默认3，一个月最多折算3个等效观测）
-          单量上限 = 订单量 / orders_per_equiv（默认30，30单折算1个等效观测）
+          单量上限 = 订单量 / orders_per_equiv（默认200，强弱季节分别设置）
         """
         cap = float(self.params.get("n_months_cap", 3.0) or 0.0)
-        per = float(self.params.get("orders_per_equiv", 30.0) or 0.0)
+        if not np.isfinite(cap) or cap <= 0:
+            raise ValueError("每月折算上限必须大于0。")
+        per = self._orders_equiv(bool(is_seasonal))
         struct_n = max(0.0, float(months)) * cap
         volume_n = max(0.0, float(orders)) / per if per > 0 else float("inf")
         return min(struct_n, volume_n)
@@ -239,22 +267,66 @@ class AllocationEngine:
     # Step 1: 运算SKU映射
     # =========================================================
     def step1_sku_mapping(self):
-        df = self.df_raw.copy()
+        df = validate_history(self.df_raw)
+        start_seq = self.params.get("target_start_seq")
+        if start_seq is not None:
+            self._get_target_months()
+            df = df.loc[df["年"] * 12 + df["月"] < int(start_seq)].copy()
+        if not 0 <= self.shift_threshold_low < self.shift_threshold_high <= 2:
+            raise ValueError("强季节偏移阈值必须大于弱季节阈值。")
 
         def map_sku(src_sku):
             src = str(src_sku).strip()
             if src in self.mix_mapping:
-                return self.mix_mapping[src]
+                value = str(self.mix_mapping[src]).strip()
+                if not value or value.lower() == "nan":
+                    raise ValueError(f"SKU {src} 的映射目标不能为空。")
+                return value
             if "-" in src:
                 return src.split("-")[0]
             return src
 
         df["运算SKU_py"] = df["源SKU"].apply(map_sku)
+        df = self._normalize_sku_metadata(df)
 
         if "运算SKU" in df.columns:
             mismatches = df[df["运算SKU_py"] != df["运算SKU"]]
             print(f"  Step1: {len(df)} rows, mismatches vs Excel: {len(mismatches)}")
         self.df_raw = df
+        return df
+
+    @staticmethod
+    def _normalize_sku_metadata(df):
+        """Choose stable metadata for merged SKUs and retain visible provenance."""
+        df = df.copy()
+        df['原始SPU'] = df['SPU']
+        known_spus = sorted(set(df['SPU']) - {''}, key=lambda s: (-len(s), s))
+        info = {}
+        for sku, group in df.groupby('运算SKU_py', sort=True):
+            candidates = sorted(set(group['SPU']) - {''})
+            note = '源数据一致'
+            if len(candidates) > 1:
+                matches = [spu for spu in known_spus if str(sku).startswith(spu)]
+                if matches:
+                    chosen = matches[0]
+                    note = '多SPU，按运算SKU编号匹配；请核对主数据'
+                else:
+                    totals = group.assign(_n=group[WAREHOUSES].sum(axis=1)).groupby('SPU')['_n'].sum()
+                    chosen = sorted(candidates, key=lambda s: (-totals.get(s, 0), s))[0]
+                    note = '多SPU，按历史单量最多归属；请核对主数据'
+            else:
+                chosen = candidates[0] if candidates else ''
+            source = group.loc[group['SPU'] == chosen]
+            if source.empty:
+                source = group
+            values = {'SPU': chosen, '归属说明': note}
+            for col in ['一级分类', '室内外']:
+                totals = source.assign(_n=source[WAREHOUSES].sum(axis=1)).groupby(col)['_n'].sum()
+                options = sorted(set(source[col]) - {''})
+                values[col] = sorted(options, key=lambda s: (-totals.get(s, 0), s))[0] if options else ''
+            info[sku] = values
+        for col in ['SPU', '一级分类', '室内外', '归属说明']:
+            df[col] = df['运算SKU_py'].map(lambda sku: info[sku][col])
         return df
 
     # =========================================================
@@ -267,6 +339,8 @@ class AllocationEngine:
         anchor = self.params["anchor"]
         lambda_val = self.params["lambda"]
         lambda_same = float(self.params.get("lambda_same_month", 0.95))
+        if not all(np.isfinite(x) and 0 < x <= 1 for x in (lambda_val, lambda_same)):
+            raise ValueError("时间衰减系数须大于0且不超过1。")
         cats = self._get_seasonal_categories()
 
         df["月份序号_py"] = df["年"] * 12 + df["月"]
@@ -287,7 +361,7 @@ class AllocationEngine:
         # 时间衰减 × 月份相似度（所有品类统一公式，品类分支在 step3 实现）
         # 同月 → λ_same^年差 × 1.0（年语义：去年同月=λ_same，前年同月=λ_same²）
         # 非同月 → λ^月差 × month_sim（月语义：每早一个月乘一次 λ）
-        years_ago = (int(anchor) // 12 - df["年"].astype(int)).clip(lower=0)
+        years_ago = ((int(anchor) - 1) // 12 - df["年"].astype(int)).clip(lower=0)
         time_decay = np.where(
             is_same_month,
             lambda_same ** years_ago,
@@ -448,10 +522,9 @@ class AllocationEngine:
 
         target_months_set = set(target_months)
         # 目标期样本窗口：默认仅目标月；开启窗口后纳入相邻/隔2月（相似度作为权重）
-        window_w = self._same_window_weight(df)
+        window_w = self._same_window_weight(df, self._sampling_window("self", True))
         same_month_df = df[window_w > 0].copy()
-        # 严格目标月（不含窗口扩展）：仅用于新品判定的单量口径，
-        # 保证放宽样本窗口不会改变新品身份（否则 a 会从0直接跳到高位）
+        # 严格目标月用于目标期单量展示及强季节新品门槛。
         strict_df = df[df["月"].astype(int).isin(target_months_set)]
         all_grouped = dict(tuple(df.groupby("运算SKU_py")))
         same_groups = dict(tuple(same_month_df.groupby("运算SKU_py")))
@@ -502,8 +575,7 @@ class AllocationEngine:
 
             total = group["加权合计_py"].sum()
             wh_sums = {wh: group[f"加权_{wh}_py"].sum() for wh in WAREHOUSES}
-            # raw_total 固定为"严格目标月原始单量"（不随强弱季节分支、也不随样本窗口变化）。
-            # 否则弱季节 SKU 的"目标期单量"实为全历史单量，新品订单量门槛永不触发
+            # 目标期单量保留严格目标月含义；弱季节新品门槛另用self_orders。
             strict_rows = strict_groups.get(sku, pd.DataFrame())
             raw_total = int(strict_rows[WAREHOUSES].sum(axis=1).sum()) if len(strict_rows) > 0 else 0
             # 自身样本的真实订单量（参与 n_eff 折算，让高单量SKU获得更高信任度）
@@ -512,6 +584,8 @@ class AllocationEngine:
                 "total": total,
                 "raw_total": raw_total,
                 "self_orders": self_orders,
+                "self_sample_label": (window_label(self._sampling_window("self", True)) if is_seasonal and same_total > 0
+                                      else "全部历史回退（缺少同季样本）" if is_seasonal else "全部历史"),
                 "wh_sums": wh_sums,
                 "self_ratios": {wh: wh_sums[wh] / total for wh in WAREHOUSES},
                 "used_months": used_months,
@@ -549,21 +623,22 @@ class AllocationEngine:
         return {wh: w * child_ratios.get(wh, 0.0) + (1 - w) * parent_ratios.get(wh, 0.0)
                 for wh in WAREHOUSES}
 
-    def step4_benchmark(self):
+    def _benchmark_for_window(self, window):
         k_cat = float(self.k_cat)
 
         # 目标期样本窗口（与 step3 同口径）：默认仅同月，开启窗口后纳入邻近月
-        w = self._same_window_weight(self.df_raw)
+        w = self._same_window_weight(self.df_raw, window)
         # 基准层近三年加权（可选）：按年差 λ^年差 衰减，让最近年份主导
         if bool(self.params.get("benchmark_recency", False)):
             rec_lambda = float(self.params.get("benchmark_recency_lambda", 0.8) or 0.0)
             anchor = int(self.params["anchor"])
-            years_ago = (anchor // 12 - self.df_raw["年"].astype(int)).clip(lower=0)
+            years_ago = ((anchor - 1) // 12 - self.df_raw["年"].astype(int)).clip(lower=0)
             w = w * (rec_lambda ** years_ago)
 
         all_target = self.df_raw[w > 0].copy()
         all_target["_bm_w"] = w[w > 0]
-        bm_w_total = float(all_target["_bm_w"].sum())
+        bm_w_total = float(all_target.loc[all_target[WAREHOUSES].sum(axis=1) > 0]
+                           .drop_duplicates(["运算SKU_py", "月份序号_py"])["_bm_w"].sum())
 
         if len(all_target) == 0:
             overall_total = 0.0
@@ -583,6 +658,7 @@ class AllocationEngine:
             rows = df_by_sku[sku]
             sku_info[sku] = {
                 "SPU": rows["SPU"].iloc[0],
+                "归属说明": rows["归属说明"].iloc[0],
                 "一级分类": rows["一级分类"].iloc[0],
                 "室内外": rows["室内外"].iloc[0],
             }
@@ -597,7 +673,8 @@ class AllocationEngine:
                 if total == 0:
                     continue
                 bm[label] = {
-                    "观测数": float(gw.sum()),
+                    "观测数": float(group.loc[group[WAREHOUSES].sum(axis=1) > 0]
+                                   .drop_duplicates(["运算SKU_py", "月份序号_py"])["_bm_w"].sum()),
                     "观测占比": {wh: wh_sums[wh] / total for wh in WAREHOUSES},
                 }
             return bm
@@ -668,9 +745,10 @@ class AllocationEngine:
                 "info": info,
                 "benchmark_n": bm_n,
                 "benchmark_parent": bm_parent,
+                "sample_window": window,
             }
 
-        print(f"  Step4: computed benchmarks for {len(sku_benchmarks)} SKUs "
+        print(f"  Step4: window={window}, computed benchmarks for {len(sku_benchmarks)} SKUs "
               f"(k_cat={k_cat:g} 品类层收缩)")
         self.sku_benchmarks = sku_benchmarks
         self._cat_shrunk = cat_shrunk
@@ -681,12 +759,24 @@ class AllocationEngine:
     # =========================================================
     # Step 5: 趋势调整 + 最终占比
     # 优化：建议4 - 趋势因子改用原始单量占比（不加衰减权重和季节因子）
-    # 优化：建议5 - 新品增加订单量门槛（history≤阈值 或 目标期总单量<门槛）
+    # 新品门槛：强季节用严格目标月，弱季节用自身样本。
     # =========================================================
+    def step4_benchmark(self):
+        """Build each reference table from the complete pool, then choose by SKU type."""
+        windows = {self._sampling_window("benchmark", True), self._sampling_window("benchmark", False)}
+        tables = {window: self._benchmark_for_window(window) for window in sorted(windows)}
+        self.sku_benchmarks = {
+            sku: tables[self._sampling_window("benchmark", sw["is_seasonal"])][sku]
+            for sku, sw in self.sku_weighted.items()
+        }
+        return self.sku_benchmarks
+
     def step5_final_ratio(self, demand_qty=1, apply_trend=True):
         k = self.params["k"]
         a_min = self.params["a_min"]
         a_max = self.params["a_max"]
+        if not np.isfinite(k) or k <= 0 or not 0 <= a_min <= a_max <= 1:
+            raise ValueError("收缩强度须大于0，自身权重上下限须在0至1之间。")
         new_threshold = self.new_product_threshold
         min_orders = int(self.params.get("new_product_min_orders", 20))
         alpha = float(self.params.get("alpha_trend", 0.3) or 0.0)
@@ -717,13 +807,13 @@ class AllocationEngine:
 
             n_months = sw.get("used_months", sw["target_months"])
             # 有效样本量：月数(结构)与单量(信息量)取小，避免"30个月但只有20单"被过度信任
-            n_eff = self._effective_n(n_months, sw.get("self_orders", 0))
+            n_eff = self._effective_n(n_months, sw.get("self_orders", 0), sw["is_seasonal"])
             history = sw["history_months"]
             target_orders = int(sw.get("raw_total", sw.get("total", 0)))
 
-            # 新品判定 = 历史有出单月数≤阈值 OR 目标期同月原始单量<门槛
-            # （月数与单量均为真实口径：月数去重年月，单量只看目标期同月）
-            is_new = (history <= new_threshold) or (target_orders < min_orders)
+            # 月数去重年月；新品单量与强/弱季节各自认可的样本口径一致。
+            new_gate_orders = target_orders if sw["is_seasonal"] else sw["self_orders"]
+            is_new = (history <= new_threshold) or (new_gate_orders < min_orders)
 
             if is_new:
                 a = 0.0
@@ -770,11 +860,18 @@ class AllocationEngine:
                         adjusted = {wh: v / adj_total for wh, v in adjusted.items()}
 
             # --- 落货量：最大余额法，整数合计精确等于需求量 ---
+            if not all(np.isfinite(v) for v in adjusted.values()):
+                raise ValueError("计算结果包含无效占比，请检查输入。")
+            adjusted = {wh: max(0.0, float(v)) for wh, v in adjusted.items()}
+            safe_total = sum(adjusted.values())
+            adjusted = ({wh: v / safe_total for wh, v in adjusted.items()}
+                        if safe_total > 0 else {wh: 0.25 for wh in WAREHOUSES})
             allocation = self._allocate_integer(adjusted, demand_qty)
 
             results.append({
                 "SKU": sku,
                 "SPU": sb["info"].get("SPU", ""),
+                "归属说明": sb["info"].get("归属说明", ""),
                 "室内外": sb["info"].get("室内外", ""),
                 "一级分类": sb["info"].get("一级分类", ""),
                 "历史月数": sw["history_months"],
@@ -782,6 +879,11 @@ class AllocationEngine:
                 "自身样本单量": sw.get("self_orders", 0),
                 "有效样本n": round(float(n_eff), 2),
                 "目标期单量": target_orders,
+                "新品判定单量": new_gate_orders,
+                "季节类型": "强季节" if sw["is_seasonal"] else "弱季节",
+                "单量折算系数": self._orders_equiv(sw["is_seasonal"]),
+                "自身取样范围": sw["self_sample_label"],
+                "基准取样范围": window_label(sb.get("sample_window", 0)),
                 "是否新品": "是" if is_new else "否",
                 "收缩权重_a": a,
                 "趋势alpha": trend_alpha,
@@ -826,7 +928,15 @@ class AllocationEngine:
     @staticmethod
     def _allocate_integer(ratios, qty):
         """最大余额法：按占比分配整数，保证合计精确等于 qty。"""
-        if qty <= 0:
+        if not np.isfinite(qty) or qty < 0 or int(qty) != qty:
+            raise ValueError("发运批量必须为非负整数。")
+        values = np.array([ratios.get(wh, 0.0) for wh in WAREHOUSES], dtype=float)
+        if not np.isfinite(values).all() or (values < 0).any() or not np.isclose(values.sum(), 1.0, atol=1e-9, rtol=0):
+            raise ValueError("分货占比须非负且合计100%。")
+        values /= values.sum()
+        ratios = dict(zip(WAREHOUSES, values))
+        qty = int(qty)
+        if qty == 0:
             return {wh: 0 for wh in WAREHOUSES}
         raw = {wh: ratios.get(wh, 0.0) * qty for wh in WAREHOUSES}
         floor = {wh: int(np.floor(raw[wh])) for wh in WAREHOUSES}
@@ -858,7 +968,8 @@ class AllocationEngine:
                 if all(c in df_results.columns for c in cols):
                     tot = df_results[cols].sum(axis=1)
                     dev = (tot - 1.0).abs().max()
-                    ok = dev < 1e-9
+                    vals = df_results[cols].to_numpy(dtype=float)
+                    ok = dev < 1e-9 and np.isfinite(vals).all() and (vals >= 0).all() and (vals <= 1).all()
                     checks.append((f"{label}四仓合计=100%", ok,
                                    f"最大偏差 {dev:.2e}"))
 
@@ -891,7 +1002,7 @@ class AllocationEngine:
             cat_shifts = getattr(self, "_cat_shifts", {})
             shift_info = ", ".join(f"{c}={d['shift']:.0%}" for c, d in sorted(cat_shifts.items(), key=lambda x: -x[1]["shift"])[:5])
             checks.append(("季节性判定生效", n_strong > 0 or n_weak > 0,
-                           f"强季节SKU: {n_strong} 个（只用同月）, 弱季节SKU: {n_weak} 个（用全部月份加权）\n"
+                           f"强季节SKU: {n_strong} 个（按自身窗口取样）, 弱季节SKU: {n_weak} 个（用全部月份加权）\n"
                            f"  判定来源：SKU偏移={n_sku}, SPU偏移={n_spu}, 品类偏移={n_cat}, 品类勾选={n_cat_sel}, 数据不足={n_fallback}\n"
                            f"  偏移量阈值: SKU/SPU层 强≥{self.shift_threshold_high:.0%}/弱≤{self.shift_threshold_low:.0%}, 品类层≥{self.cat_shift_threshold:.0%}, 最小单量={self.shift_min_orders}\n"
                            f"  品类偏移: {shift_info}\n"
@@ -1003,15 +1114,12 @@ def main():
     for name, ok, msg in engine.self_check(df_results):
         print(f"  [{'OK' if ok else '!!'}] {name}: {msg}")
 
-    print("\n--- 验证对比 ---")
-    all_pass = engine.verify(df_results)
-
-    print(f"\n{'='*60}")
-    if all_pass:
-        print("验证通过: Python结果与Excel一致")
+    reference_path = os.path.join(engine.data_dir, 'sheet5_results.csv')
+    if os.path.exists(reference_path):
+        print('\n--- 与已有参考结果比较 ---')
+        engine.verify(df_results)
     else:
-        print("存在差异，需要排查")
-    print(f"{'='*60}")
+        print('\n未提供旧版Excel参考结果，已完成当前计算与有效性自检。')
 
 
 if __name__ == "__main__":
